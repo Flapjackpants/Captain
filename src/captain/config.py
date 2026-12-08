@@ -38,7 +38,7 @@ DEFAULTS: dict[str, Any] = {
 }
 
 APPLY_MODES = frozenset({"replace_in_place", "replace_ripple", "new_timeline"})
-WHISPER_MODELS: tuple[str, ...] = ("small", "medium", "large-v3-turbo", "large-v3")
+WHISPER_MODELS: tuple[str, ...] = ("small", "medium", "large-v3-turbo", "large-v3", "crisperwhisper")
 REPEAT_MODES: tuple[str, ...] = ("smart", "exact")
 REPEAT_SENSITIVITIES: tuple[str, ...] = ("conservative", "balanced", "aggressive")
 

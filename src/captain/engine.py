@@ -114,6 +114,8 @@ def probe_duration(media_path: str) -> float:
 _MODEL_REPOS: dict[str, str] = {
     "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
     "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    # Verbatim fine-tune: keeps fillers ([UM], [UH]), repeats and false starts.
+    "crisperwhisper": "nyralabs/faster_CrisperWhisper",
 }
 
 
@@ -123,6 +125,11 @@ def _repo_for_model(model_name: str) -> str:
     if model_name in _MODEL_REPOS:
         return _MODEL_REPOS[model_name]
     return f"Systran/faster-whisper-{model_name}"
+
+
+def _verbatim_suppress_tokens(tokenizer) -> list[int]:
+    """faster-whisper's default non-speech list minus the space token CrisperWhisper emits on its own."""
+    return [t for t in tokenizer.non_speech_tokens if t != tokenizer.encode(" ")[0]]
 
 
 def _wanted_file(filename: str) -> bool:
@@ -288,6 +295,19 @@ class Transcriber:
         }
         if initial_prompt:
             kwargs["initial_prompt"] = initial_prompt
+        if _repo_for_model(self.model_name) == _MODEL_REPOS["crisperwhisper"]:
+            # CrisperWhisper emits the standalone space itself; suppressing it
+            # glues every word to the next ("I've.Gone.Through...").
+            from faster_whisper.tokenizer import Tokenizer
+
+            kwargs["suppress_tokens"] = _verbatim_suppress_tokens(
+                Tokenizer(
+                    model.hf_tokenizer,
+                    model.model.is_multilingual,
+                    task="transcribe",
+                    language="en",
+                )
+            )
 
         segments, _info = model.transcribe(audio_path, **kwargs)
 

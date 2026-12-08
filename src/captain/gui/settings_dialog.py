@@ -45,7 +45,8 @@ class SettingsDialog(QDialog):
         self.model_combo.setCurrentText(current_model)
         self.model_combo.setToolTip(
             "Used for new transcriptions. Larger models are more accurate but "
-            "slower and download once (large-v3-turbo \u2248 1.6 GB)."
+            "slower and download once (large-v3-turbo \u2248 1.6 GB). crisperwhisper "
+            "(\u2248 3.1 GB) keeps ums, uhs and repeats; non-commercial license."
         )
         self._initial_model = current_model
 
