@@ -22,11 +22,19 @@ machine.
 ## Install (macOS)
 
 **Requirements:** DaVinci Resolve Free or Studio (not the Mac App Store build),
-Python 3.11–3.13, FFmpeg on your PATH (`brew install ffmpeg`), ~2 GB for the
-Whisper model on first use.
+Python 3.11–3.13, FFmpeg on your PATH (`brew install ffmpeg`), 1.6 GB for the
+default Whisper model on first use (up to 3.1 GB; see [Whisper models](#whisper-models)).
+
+Latest release (recommended):
 
 ```bash
 curl -fsSL https://github.com/Flapjackpants/Captain/archive/refs/tags/v1.1.0.tar.gz | tar xz && bash Captain-1.1.0/setupfiles/install-mac.sh
+```
+
+Latest development version (`main` branch; newest fixes, may be unstable):
+
+```bash
+curl -fsSL https://github.com/Flapjackpants/Captain/archive/refs/heads/main.tar.gz | tar xz && bash Captain-main/setupfiles/install-mac.sh
 ```
 
 Fully quit and reopen Resolve, open a project, then:
@@ -40,6 +48,18 @@ From a local clone (development):
 ```bash
 bash setupfiles/install-mac.sh
 ```
+
+### Whisper models
+
+Pick a model in Captain's Settings; it downloads once on first use.
+
+| Model | Download | Notes |
+| --- | --- | --- |
+| `small` | 0.5 GB | Fastest, least accurate. |
+| `medium` | 1.5 GB | Faster than large models, less accurate. |
+| `large-v3-turbo` (default) | 1.6 GB | Near large-v3 accuracy at a fraction of the time. |
+| `large-v3` | 3.1 GB | Most accurate standard model; slowest. |
+| `crisperwhisper` | 3.1 GB | Verbatim: keeps fillers (`[UM]`, `[UH]`), repeats and false starts. About as slow as large-v3. CC BY-NC 4.0 (non-commercial use only). |
 
 ## Usage
 
