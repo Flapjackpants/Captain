@@ -470,6 +470,67 @@ def test_caption_template_imported_from_drb_when_missing(monkeypatch, tmp_path):
     assert len(media_pool.requests) == 1
 
 
+def test_caption_template_created_when_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr("captain.api.data_dir", lambda: tmp_path)
+    title = _FakeClip("Fusion Title")
+    root = _FakeFolder("Master")
+    original = object()
+    exported = []
+
+    class Scratch:
+        def InsertFusionTitleIntoTimeline(self, name):
+            assert name == "Text+"
+            return type("Item", (), {"GetMediaPoolItem": lambda _self: title})()
+
+    scratch = Scratch()
+
+    class Pool:
+        deleted = []
+
+        def GetRootFolder(self):
+            return root
+
+        def AddSubFolder(self, parent, name):
+            folder = _FakeFolder(name)
+            folder.Export = exported.append
+            parent.subs.append(folder)
+            return folder
+
+        def SetCurrentFolder(self, _folder):
+            return True
+
+        def CreateEmptyTimeline(self, _name):
+            return scratch
+
+        def MoveClips(self, clips, folder):
+            folder.clips.extend(clips)
+            return True
+
+        def DeleteTimelines(self, timelines):
+            self.deleted.extend(timelines)
+            return True
+
+    class Project:
+        current = original
+
+        def GetCurrentTimeline(self):
+            return self.current
+
+        def SetCurrentTimeline(self, timeline):
+            self.current = timeline
+            return True
+
+    project = Project()
+    handler = ResolveHandler()
+    handler._project = lambda: project
+    pool = Pool()
+
+    assert handler._caption_template(pool) is title
+    assert project.current is original
+    assert pool.deleted == [scratch]
+    assert exported == [str(tmp_path / "caption-template.drb")]
+
+
 def test_caption_generation_errors_without_template(monkeypatch, tmp_path):
     from captain.api import NO_CAPTION_TEMPLATE_MSG
 

@@ -32,8 +32,8 @@ log = logging.getLogger("Captain.api")
 CAPTION_TEMPLATE_BIN = "Captain"
 CAPTION_TEMPLATE_FILE = "caption-template.drb"
 NO_CAPTION_TEMPLATE_MSG = (
-    "No Text+ caption template found. Drag a Text+ title from Effects → Titles "
-    "into the Media Pool's 'Captain' bin, then try again."
+    "No Text+ caption template found, and Captain could not create one. "
+    "See ~/Library/Application Support/Captain/resolve-script.log."
 )
 
 ENV_BRIDGE_URL = "CAPTAIN_BRIDGE_URL"
@@ -715,7 +715,48 @@ class ResolveHandler:
                 log.warning("Could not import the caption template", exc_info=True)
             found = self._find_caption_template(media_pool)
         if found is None:
+            found = self._create_caption_template(media_pool)
+        if found is None:
             raise ResolveError(NO_CAPTION_TEMPLATE_MSG)
+        return found
+
+    def _create_caption_template(self, media_pool: Any) -> Any | None:
+        """Seed the Captain bin with a Text+ title inserted on a scratch timeline."""
+        project = self._project()
+        try:
+            original = project.GetCurrentTimeline()
+            root = media_pool.GetRootFolder()
+            bin_ = next(
+                (f for f in root.GetSubFolderList() or [] if f.GetName() == CAPTION_TEMPLATE_BIN),
+                None,
+            ) or media_pool.AddSubFolder(root, CAPTION_TEMPLATE_BIN)
+            media_pool.SetCurrentFolder(bin_)
+            scratch = media_pool.CreateEmptyTimeline(f"Captain Template {int(time.time())}")
+        except Exception:
+            log.warning("Could not prepare a caption template", exc_info=True)
+            return None
+        if scratch is None:
+            return None
+        try:
+            project.SetCurrentTimeline(scratch)
+            item = scratch.InsertFusionTitleIntoTimeline("Text+")
+            mp_item = item.GetMediaPoolItem() if item else None
+            log.info("caption template: title=%s media_pool_item=%s", item is not None, mp_item is not None)
+            if mp_item is not None:
+                media_pool.MoveClips([mp_item], bin_)
+        except Exception:
+            log.warning("Could not create a caption template", exc_info=True)
+        finally:
+            if original is not None:
+                project.SetCurrentTimeline(original)
+            media_pool.DeleteTimelines([scratch])
+        found = self._find_caption_template(media_pool)
+        path = data_dir() / CAPTION_TEMPLATE_FILE
+        if found is not None and not path.is_file():
+            try:
+                bin_.Export(str(path))
+            except Exception:
+                log.warning("Could not export the caption template", exc_info=True)
         return found
 
     def create_captions(

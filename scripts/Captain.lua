@@ -984,8 +984,8 @@ local function apply_caption_style(item, caption, settings)
 end
 
 local CAPTION_TEMPLATE_BIN = "Captain"
-local NO_CAPTION_TEMPLATE_MSG = "No Text+ caption template found. Drag a Text+ title from "
-    .. "Effects → Titles into the Media Pool's 'Captain' bin, then try again."
+local NO_CAPTION_TEMPLATE_MSG = "No Text+ caption template found, and Captain could not create one. "
+    .. "See ~/Library/Application Support/Captain/resolve-script.log."
 
 local function find_caption_template(media_pool)
     local function is_title(item)
@@ -1024,6 +1024,55 @@ local function find_caption_template(media_pool)
     return walk(root)
 end
 
+-- Seeds the 'Captain' bin with a Text+ title: inserts one on a scratch timeline,
+-- moves its Media Pool item into the bin, then deletes the scratch timeline.
+local function create_caption_template(media_pool)
+    local project = current_project()
+    local original = project:GetCurrentTimeline()
+    local root = media_pool:GetRootFolder()
+    local bin = nil
+    for _, folder in ipairs(root:GetSubFolderList() or {}) do
+        if folder:GetName() == CAPTION_TEMPLATE_BIN then
+            bin = folder
+            break
+        end
+    end
+    bin = bin or media_pool:AddSubFolder(root, CAPTION_TEMPLATE_BIN)
+    if not bin then
+        script_log("caption template: could not create the Captain bin")
+        return nil
+    end
+    media_pool:SetCurrentFolder(bin)
+    local scratch = media_pool:CreateEmptyTimeline("Captain Template " .. os.time())
+    if not scratch then
+        script_log("caption template: could not create a scratch timeline")
+        return nil
+    end
+    local ok, err = pcall(function()
+        project:SetCurrentTimeline(scratch)
+        local item = scratch:InsertFusionTitleIntoTimeline("Text+")
+        local mp_item = item and item:GetMediaPoolItem()
+        script_log("caption template: title=" .. tostring(item ~= nil)
+            .. " media_pool_item=" .. tostring(mp_item ~= nil))
+        if mp_item then
+            media_pool:MoveClips({ mp_item }, bin)
+        end
+    end)
+    if not ok then
+        script_log("caption template: " .. tostring(err))
+    end
+    if original then
+        pcall(function() project:SetCurrentTimeline(original) end)
+    end
+    pcall(function() media_pool:DeleteTimelines({ scratch }) end)
+    local found = find_caption_template(media_pool)
+    local path = data_dir() .. "/caption-template.drb"
+    if found and not file_exists(path) then
+        pcall(function() bin:Export(path) end)
+    end
+    return found
+end
+
 local function caption_template(media_pool)
     local found = find_caption_template(media_pool)
     local path = data_dir() .. "/caption-template.drb"
@@ -1033,6 +1082,9 @@ local function caption_template(media_pool)
             media_pool:ImportFolderFromFile(path)
         end)
         found = find_caption_template(media_pool)
+    end
+    if not found then
+        found = create_caption_template(media_pool)
     end
     if not found then
         error(NO_CAPTION_TEMPLATE_MSG)
