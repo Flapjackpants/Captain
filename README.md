@@ -61,7 +61,8 @@ sets sensitivity; Cmd+Z reverts a pass.
 **Create Captions**. Captions are Text+ title clips appended from a template in the
 Media Pool's `Captain` bin. The installer copies `scripts/caption-template.drb` (a
 Resolve bin export containing one Text+ title) and Captain imports it on first use;
-without it, drag Text+ from Effects → Titles into a `Captain` bin once.
+without it, Captain creates the template itself on first use and saves the `.drb` for
+later projects.
 Return splits a line at the caret; Backspace at a line start (or Delete) merges it
 into the previous line; right-click a line for merge/split. Undo/redo is supported.
 Style and preview Text+ titles, with auto-fit, word-by-word, hold-through-silence,
