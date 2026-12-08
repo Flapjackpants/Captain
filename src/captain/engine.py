@@ -309,7 +309,13 @@ class Transcriber:
                 )
             )
 
-        segments, _info = model.transcribe(audio_path, **kwargs)
+        from faster_whisper import BatchedInferencePipeline
+
+        # Batched decoding cuts at VAD silences instead of fixed 30 s windows,
+        # so joins no longer land mid-word.
+        segments, _info = BatchedInferencePipeline(model).transcribe(
+            audio_path, **kwargs
+        )
 
         words: list[Word] = []
         for seg_id, seg in enumerate(segments):
