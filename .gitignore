@@ -11,3 +11,4 @@ sessions/
 models/
 *.wav
 *.log
+/tests/fixtures/private/
