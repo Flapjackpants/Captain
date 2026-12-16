@@ -8,9 +8,10 @@ import logging
 import re
 import tempfile
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
@@ -69,6 +70,25 @@ APPLY_LABELS = {
     APPLY_RIPPLE: "Apply → Ripple Replace",
     APPLY_NEW: "Apply → New Timeline",
 }
+
+
+@dataclass(frozen=True)
+class _TranscriptContext:
+    """Clip anchor, batch mode, and combo selection for a transcript target."""
+
+    current_clip: ClipInfo | None
+    anchor_clip: ClipInfo | None
+    timeline_batch_mode: bool
+    combo_index: int
+
+
+@dataclass
+class _TranscriptionJob:
+    """A single active transcription worker and the context it owns."""
+
+    worker: QThread
+    target: _TranscriptContext
+    previous: _TranscriptContext
 
 
 class TranscribeWorker(QThread):
@@ -233,8 +253,10 @@ class MainWindow(QMainWindow):
         self.current_clip: ClipInfo | None = None
         self._caption_anchor_clip: ClipInfo | None = None
         self._timeline_batch_mode = False
-        self._pre_batch_context: tuple[ClipInfo | None, ClipInfo | None, bool] | None = None
-        self.worker: TranscribeWorker | None = None
+        self._job: _TranscriptionJob | None = None
+        self.worker: TranscribeWorker | TimelineTranscribeWorker | None = None
+        self._editing_enabled = False
+        self._close_requested = False
         self._search_matches: list[int] = []
         self._search_pos: int = -1
         self._script_tokens: list[str] = []
@@ -455,7 +477,28 @@ class MainWindow(QMainWindow):
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
 
+    def _is_busy(self) -> bool:
+        return self._job is not None
+
     def _set_editing_enabled(self, on: bool) -> None:
+        self._editing_enabled = bool(on)
+        self._refresh_control_state()
+
+    def _refresh_control_state(self) -> None:
+        busy = self._is_busy()
+        for widget in (
+            self.playhead_btn,
+            self.transcribe_btn,
+            self.transcribe_timeline_btn,
+            self.refresh_btn,
+            self.clip_combo,
+            self.import_script_btn,
+            self.clear_script_btn,
+            self.import_state_btn,
+            self.settings_btn,
+        ):
+            widget.setEnabled(not busy)
+        editing = self._editing_enabled and not busy
         for widget in (
             self.trim_silence_btn,
             self.trim_repeats_btn,
@@ -465,16 +508,53 @@ class MainWindow(QMainWindow):
             self.search_next_btn,
             self.export_state_btn,
         ):
-            widget.setEnabled(on)
-        self.apply_btn.setEnabled(on and not self._timeline_batch_mode)
+            widget.setEnabled(editing)
+        self.apply_btn.setEnabled(editing and not self._timeline_batch_mode)
+        self.view.setEnabled(editing)
+        self.script_view.setEnabled(not busy)
+
+    def _capture_context(self) -> _TranscriptContext:
+        return _TranscriptContext(
+            current_clip=self.current_clip,
+            anchor_clip=self._caption_anchor_clip,
+            timeline_batch_mode=self._timeline_batch_mode,
+            combo_index=self.clip_combo.currentIndex(),
+        )
+
+    def _select_combo_index(self, index: int) -> None:
+        if index < -1 or index >= self.clip_combo.count():
+            return
+        blocked = self.clip_combo.blockSignals(True)
+        try:
+            self.clip_combo.setCurrentIndex(index)
+        finally:
+            self.clip_combo.blockSignals(blocked)
+
+    def _apply_context(self, context: _TranscriptContext) -> None:
+        self.current_clip = context.current_clip
+        self._caption_anchor_clip = context.anchor_clip
+        self._timeline_batch_mode = context.timeline_batch_mode
+        self._select_combo_index(context.combo_index)
 
     def _status(self, message: str) -> None:
         self.statusBar().showMessage(message)
+
+    def closeEvent(self, event) -> None:
+        if self._is_busy():
+            self._close_requested = True
+            self._status(
+                "Transcription in progress — Captain will close when it finishes."
+            )
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _apply_mode(self) -> str:
         return config.normalize_apply_mode(self.cfg.get("apply_mode"))
 
     def _on_apply_mode_action(self) -> None:
+        if self._is_busy():
+            return
         action = self._apply_action_group.checkedAction()
         if action is None:
             return
@@ -512,6 +592,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Captain", str(e))
 
     def _load_clips(self) -> None:
+        if self._is_busy():
+            return
         if not self.resolve.connected:
             self._connect_resolve()
             if not self.resolve.connected:
@@ -574,6 +656,10 @@ class MainWindow(QMainWindow):
         self.clip_combo.blockSignals(False)
 
     def _on_clip_combo_changed(self, index: int) -> None:
+        if self._is_busy():
+            if self._job is not None:
+                self._select_combo_index(self._job.target.combo_index)
+            return
         if index < 0 or index >= len(self.clips):
             return
         if self._timeline_batch_mode:
@@ -587,6 +673,8 @@ class MainWindow(QMainWindow):
         self._caption_anchor_clip = self.current_clip
 
     def _use_playhead_clip(self) -> None:
+        if self._is_busy():
+            return
         if not self.resolve.connected:
             self._connect_resolve()
             if not self.resolve.connected:
@@ -617,6 +705,8 @@ class MainWindow(QMainWindow):
         self.script_view.apply_typography(**kwargs)
 
     def _open_settings(self) -> None:
+        if self._is_busy():
+            return
         dlg = SettingsDialog(self.cfg, self)
         if dlg.exec() != dlg.DialogCode.Accepted:
             return
@@ -710,6 +800,8 @@ class MainWindow(QMainWindow):
         return f"{safe}-captain.json"
 
     def _export_state(self) -> None:
+        if self._is_busy():
+            return
         transcript = self.view.transcript
         if transcript is None:
             QMessageBox.information(self, "Captain", "No transcript to export.")
@@ -733,6 +825,8 @@ class MainWindow(QMainWindow):
         self._status(f"Exported state to {out.name}")
 
     def _import_state(self) -> None:
+        if self._is_busy():
+            return
         if self.current_clip is None:
             row = self.clip_combo.currentIndex()
             if 0 <= row < len(self.clips):
@@ -751,7 +845,109 @@ class MainWindow(QMainWindow):
         self._save_session(transcript)
         self._status(f"Imported state ({len(transcript.words)} words)")
 
+    def _report_failure(self, message: str) -> None:
+        QMessageBox.critical(self, "Captain", f"Transcription failed:\n{message}")
+
+    def _start_transcription_job(
+        self,
+        worker: QThread,
+        target: _TranscriptContext,
+        previous: _TranscriptContext,
+    ) -> None:
+        if self._is_busy():
+            return
+        job = _TranscriptionJob(worker=worker, target=target, previous=previous)
+        self._job = job
+        self.worker = worker
+        self._apply_context(target)
+        self._show_progress(True)
+        self._refresh_control_state()
+        worker.progress.connect(self._on_progress)
+        worker.finished_ok.connect(self._on_transcribed)
+        worker.failed.connect(self._on_transcribe_failed)
+        worker.finished.connect(self._on_worker_finished)
+        try:
+            worker.start()
+        except Exception as e:
+            log.exception("Could not start transcription worker")
+            self._clear_job(worker)
+            self._apply_context(previous)
+            self._set_editing_enabled(self.view.transcript is not None)
+            self._show_progress(False)
+            self._refresh_control_state()
+            self._report_failure(str(e))
+
+    def _clear_job(self, worker: QThread | None = None) -> None:
+        job = self._job
+        if job is None:
+            return
+        if worker is not None and job.worker is not worker:
+            return
+        self._job = None
+        self.worker = None
+
+    @Slot(object)
+    def _on_transcribed(self, transcript: Transcript) -> None:
+        job = self._job
+        sender = self.sender()
+        if job is not None and sender is not None and sender is not job.worker:
+            return
+        if job is not None:
+            self._apply_context(job.target)
+            target_clip = job.target.current_clip
+            previous = job.previous
+        else:
+            target_clip = self.current_clip
+            previous = None
+        try:
+            if self.view.transcript and self.view.transcript.script_text:
+                transcript.script_text = self.view.transcript.script_text
+            elif self._script_raw:
+                transcript.script_text = self._script_raw
+            self._save_session(transcript, clip=target_clip)
+            self._show_transcript(transcript, clip=target_clip)
+        except Exception as e:
+            log.exception("Could not save transcription result")
+            if previous is not None:
+                self._apply_context(previous)
+            self._set_editing_enabled(self.view.transcript is not None)
+            self._show_progress(False)
+            self._refresh_control_state()
+            self._report_failure(str(e))
+            return
+        self._show_progress(False)
+        self._refresh_control_state()
+
+    @Slot(str)
+    def _on_transcribe_failed(self, message: str) -> None:
+        job = self._job
+        sender = self.sender()
+        if job is not None and sender is not None and sender is not job.worker:
+            return
+        if job is not None:
+            self._apply_context(job.previous)
+        self._set_editing_enabled(self.view.transcript is not None)
+        self._show_progress(False)
+        self._refresh_control_state()
+        self._report_failure(message)
+
+    @Slot()
+    def _on_worker_finished(self) -> None:
+        job = self._job
+        sender = self.sender()
+        if job is None or (sender is not None and sender is not job.worker):
+            return
+        self._clear_job(job.worker)
+        self._set_editing_enabled(self.view.transcript is not None)
+        self._show_progress(False)
+        self._refresh_control_state()
+        if self._close_requested:
+            self._close_requested = False
+            self.close()
+
     def _transcribe(self) -> None:
+        if self._is_busy():
+            return
         row = self.clip_combo.currentIndex()
         if row < 0 or row >= len(self.clips):
             QMessageBox.information(
@@ -760,12 +956,10 @@ class MainWindow(QMainWindow):
                 "Select a clip first (Use Playhead Clip, or pick from the dropdown).",
             )
             return
-        self.current_clip = self.clips[row]
-        self._caption_anchor_clip = self.current_clip
-        self._timeline_batch_mode = False
-        self._pre_batch_context = None
+        selected_clip = self.clips[row]
+        target = _TranscriptContext(selected_clip, selected_clip, False, row)
 
-        session = self._session_path(self.current_clip)
+        session = self._session_path(selected_clip)
         if session.exists():
             answer = QMessageBox.question(
                 self,
@@ -779,17 +973,19 @@ class MainWindow(QMainWindow):
                 if choice is None:
                     return
                 if choice == "saved":
+                    self._apply_context(target)
                     self._show_transcript(Transcript.load(session, clean=False))
+                    self._refresh_control_state()
                     return
                 transcript = self._prompt_import_state()
                 if transcript is None:
                     return
+                self._apply_context(target)
                 self._show_transcript(transcript)
-                self._save_session(transcript)
+                self._save_session(transcript, clip=selected_clip)
+                self._refresh_control_state()
                 return
 
-        self.transcribe_btn.setEnabled(False)
-        self._show_progress(True)
         prompt = None
         if self._alignment is not None:
             prompt = self._alignment.vocabulary_prompt() or None
@@ -797,19 +993,24 @@ class MainWindow(QMainWindow):
             prompt = AlignmentResult(
                 script_tokens=self._script_tokens
             ).vocabulary_prompt() or None
-        self.worker = TranscribeWorker(
-            self.current_clip,
-            self.transcriber,
-            self.cfg["language"],
-            self.resolve,
-            initial_prompt=prompt,
-        )
-        self.worker.progress.connect(self._on_progress)
-        self.worker.finished_ok.connect(self._on_transcribed)
-        self.worker.failed.connect(self._on_transcribe_failed)
-        self.worker.start()
+        try:
+            worker = TranscribeWorker(
+                selected_clip,
+                self.transcriber,
+                self.cfg["language"],
+                self.resolve,
+                initial_prompt=prompt,
+            )
+        except Exception as e:
+            log.exception("Could not create transcription worker")
+            self._report_failure(str(e))
+            return
+        previous = self._capture_context()
+        self._start_transcription_job(worker, target, previous)
 
     def _transcribe_timeline(self) -> None:
+        if self._is_busy():
+            return
         if not self.resolve.connected:
             self._connect_resolve()
             if not self.resolve.connected:
@@ -893,44 +1094,42 @@ class MainWindow(QMainWindow):
             file_path="",
             fps=fps,
         )
-        self._pre_batch_context = (
-            self.current_clip,
-            self._caption_anchor_clip,
-            self._timeline_batch_mode,
-        )
-        self.current_clip = aggregate
-        self._caption_anchor_clip = anchor
-        self._timeline_batch_mode = True
+        previous = self._capture_context()
         anchor_index = self._find_clip_index(anchor)
-        if anchor_index >= 0:
-            self.clip_combo.blockSignals(True)
-            self.clip_combo.setCurrentIndex(anchor_index)
-            self.clip_combo.blockSignals(False)
-        self.transcribe_btn.setEnabled(False)
-        self.transcribe_timeline_btn.setEnabled(False)
-        self.transcribe_timeline_btn.setEnabled(False)
-        self._show_progress(True)
+        target = _TranscriptContext(
+            aggregate,
+            anchor,
+            True,
+            anchor_index if anchor_index >= 0 else previous.combo_index,
+        )
         prompt = None
         if self._alignment is not None:
             prompt = self._alignment.vocabulary_prompt() or None
         elif self._script_tokens:
             prompt = AlignmentResult(script_tokens=self._script_tokens).vocabulary_prompt() or None
-        self.worker = TimelineTranscribeWorker(
-            selected,
-            self.transcriber,
-            self.cfg["language"],
-            self.resolve,
-            start_frame,
-            fps,
-            timeline_name,
-            initial_prompt=prompt,
-        )
-        self.worker.progress.connect(self._on_progress)
-        self.worker.finished_ok.connect(self._on_transcribed)
-        self.worker.failed.connect(self._on_transcribe_failed)
-        self.worker.start()
+        try:
+            worker = TimelineTranscribeWorker(
+                selected,
+                self.transcriber,
+                self.cfg["language"],
+                self.resolve,
+                start_frame,
+                fps,
+                timeline_name,
+                initial_prompt=prompt,
+            )
+        except Exception as e:
+            log.exception("Could not create timeline transcription worker")
+            self._report_failure(str(e))
+            return
+        self._start_transcription_job(worker, target, previous)
 
+    @Slot(float, str)
     def _on_progress(self, fraction: float, message: str) -> None:
+        job = self._job
+        sender = self.sender()
+        if job is None or (sender is not None and sender is not job.worker):
+            return
         if fraction < 0:
             self.progress.setRange(0, 0)
         else:
@@ -941,32 +1140,14 @@ class MainWindow(QMainWindow):
                 pct = 1
             self.progress.setValue(pct)
         self.stage_label.setText(message)
-        self._status(message)
+        if not self._close_requested:
+            self._status(message)
 
-    def _on_transcribed(self, transcript: Transcript) -> None:
-        self.transcribe_btn.setEnabled(True)
-        self.transcribe_timeline_btn.setEnabled(True)
-        self._pre_batch_context = None
-        self._show_progress(False)
-        if self.view.transcript and self.view.transcript.script_text:
-            transcript.script_text = self.view.transcript.script_text
-        elif self._script_raw:
-            transcript.script_text = self._script_raw
-        self._save_session(transcript)
-        self._show_transcript(transcript)
-
-    def _on_transcribe_failed(self, message: str) -> None:
-        self.transcribe_btn.setEnabled(True)
-        self.transcribe_timeline_btn.setEnabled(True)
-        if self._pre_batch_context is not None:
-            self.current_clip, self._caption_anchor_clip, self._timeline_batch_mode = self._pre_batch_context
-        self._pre_batch_context = None
-        self._set_editing_enabled(self.view.transcript is not None)
-        self._show_progress(False)
-        QMessageBox.critical(self, "Captain", f"Transcription failed:\n{message}")
-
-    def _show_transcript(self, transcript: Transcript) -> None:
-        clip = self.current_clip
+    def _show_transcript(
+        self, transcript: Transcript, clip: ClipInfo | None = None
+    ) -> None:
+        if clip is None:
+            clip = self.current_clip
         if clip is not None:
             self.view.set_timeline_context(clip.timeline_start_frame, clip.fps)
         self.view.set_silence_thresholds(
@@ -985,7 +1166,7 @@ class MainWindow(QMainWindow):
             # Script imported before transcript existed.
             if self._script_raw:
                 transcript.script_text = self._script_raw
-                self._save_session(transcript)
+                self._save_session(transcript, clip=clip)
             self._apply_alignment(transcript)
         else:
             self._alignment = None
@@ -1000,6 +1181,8 @@ class MainWindow(QMainWindow):
         )
 
     def _create_captions(self) -> None:
+        if self._is_busy():
+            return
         transcript = self.view.transcript
         clip = self.current_clip
         if transcript is None or clip is None:
@@ -1125,13 +1308,18 @@ class MainWindow(QMainWindow):
             f"Created {count} Text+ caption clips above '{clip.name}'.",
         )
 
-    def _save_session(self, transcript: Transcript) -> None:
-        if self.current_clip is not None:
+    def _save_session(
+        self, transcript: Transcript, clip: ClipInfo | None = None
+    ) -> None:
+        target = self.current_clip if clip is None else clip
+        if target is not None:
             # Sessions keep words plus edit state (order, removed, silence_cuts)
             # and script_text so reopenings can restore the working cut.
-            transcript.save(self._session_path(self.current_clip), clean=False)
+            transcript.save(self._session_path(target), clean=False)
 
     def _on_edited(self) -> None:
+        if self._is_busy():
+            return
         transcript = self.view.transcript
         if transcript is None:
             return
@@ -1144,11 +1332,15 @@ class MainWindow(QMainWindow):
     # ---- search -------------------------------------------------------------
 
     def _show_search(self) -> None:
+        if self._is_busy():
+            return
         self._search_bar.setVisible(True)
         self.search_edit.setFocus()
         self.search_edit.selectAll()
 
     def _hide_search(self) -> None:
+        if self._is_busy():
+            return
         if not self._search_bar.isVisible():
             return
         self.search_edit.clear()
@@ -1160,6 +1352,8 @@ class MainWindow(QMainWindow):
         self.view.setFocus()
 
     def _on_search_text(self, text: str) -> None:
+        if self._is_busy():
+            return
         transcript = self.view.transcript
         if transcript is None or not text.strip():
             self._search_matches = []
@@ -1176,6 +1370,8 @@ class MainWindow(QMainWindow):
             self._find_next()
 
     def _find_next(self) -> None:
+        if self._is_busy():
+            return
         if not self._search_bar.isVisible():
             return
         if not self._search_matches:
@@ -1184,6 +1380,8 @@ class MainWindow(QMainWindow):
         self._activate_search_hit()
 
     def _find_prev(self) -> None:
+        if self._is_busy():
+            return
         if not self._search_bar.isVisible():
             return
         if not self._search_matches:
@@ -1192,6 +1390,8 @@ class MainWindow(QMainWindow):
         self._activate_search_hit()
 
     def _activate_search_hit(self) -> None:
+        if self._is_busy():
+            return
         if not self._search_matches or self._search_pos < 0:
             return
         widx = self._search_matches[self._search_pos]
@@ -1202,16 +1402,22 @@ class MainWindow(QMainWindow):
         self._jump_to_word(widx)
 
     def _undo(self) -> None:
+        if self._is_busy():
+            return
         if self.view.undo():
             self._status("Undid last edit")
 
     def _redo(self) -> None:
+        if self._is_busy():
+            return
         if self.view.redo():
             self._status("Redid last edit")
 
     # ---- auto-trim -----------------------------------------------------------
 
     def _trim_silence(self) -> None:
+        if self._is_busy():
+            return
         transcript = self.view.transcript
         if transcript is None:
             return
@@ -1232,6 +1438,8 @@ class MainWindow(QMainWindow):
         )
 
     def _trim_repeats(self) -> None:
+        if self._is_busy():
+            return
         transcript = self.view.transcript
         if transcript is None:
             return
@@ -1253,6 +1461,8 @@ class MainWindow(QMainWindow):
     # ---- script compare -----------------------------------------------------
 
     def _import_script(self) -> None:
+        if self._is_busy():
+            return
         path, _filter = QFileDialog.getOpenFileName(
             self,
             "Import Script",
@@ -1286,6 +1496,8 @@ class MainWindow(QMainWindow):
             self._status(f"Imported script ({len(tokens)} words) — transcribe a clip to compare")
 
     def _clear_script(self) -> None:
+        if self._is_busy():
+            return
         self._script_tokens = []
         self._script_raw = ""
         self._alignment = None
@@ -1322,6 +1534,8 @@ class MainWindow(QMainWindow):
         )
 
     def _on_script_token(self, script_index: int) -> None:
+        if self._is_busy():
+            return
         if self._syncing_selection or self._alignment is None:
             return
         self._syncing_selection = True
@@ -1336,6 +1550,8 @@ class MainWindow(QMainWindow):
             self._syncing_selection = False
 
     def _on_transcript_word(self, word_index: int) -> None:
+        if self._is_busy():
+            return
         self._jump_to_word(word_index)
         if self._syncing_selection or self._alignment is None:
             return
@@ -1353,6 +1569,8 @@ class MainWindow(QMainWindow):
     # ---- playhead sync ---------------------------------------------------------
 
     def _jump_to_word(self, word_index: int) -> None:
+        if self._is_busy():
+            return
         transcript = self.view.transcript
         if transcript is None or self.current_clip is None:
             return
@@ -1360,6 +1578,8 @@ class MainWindow(QMainWindow):
         self._jump_to_media_second(word.start)
 
     def _jump_to_media_second(self, media_sec: float) -> None:
+        if self._is_busy():
+            return
         if self.current_clip is None:
             return
         try:
@@ -1378,6 +1598,8 @@ class MainWindow(QMainWindow):
     # ---- apply --------------------------------------------------------------
 
     def _apply(self) -> None:
+        if self._is_busy():
+            return
         transcript = self.view.transcript
         clip = self.current_clip
         if transcript is None or clip is None:
