@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
+from .config import normalize_speech_detection
 from .transcript import Transcript, Word
 
 log = logging.getLogger("Captain.engine")
@@ -243,11 +244,13 @@ class Transcriber:
         device: str = "auto",
         compute_type: str = "int8",
         models_dir: str | None = None,
+        speech_detection: str = "standard",
     ):
         self.model_name = model_name
         self.device = device
         self.compute_type = compute_type
         self.models_dir = models_dir
+        self.speech_detection = normalize_speech_detection(speech_detection)
         self._model = None
 
     def _load(self, progress: ProgressFn | None = None):
@@ -288,11 +291,17 @@ class Transcriber:
         if progress:
             progress(0.05, "Transcribing...")
 
+        speech_detection = normalize_speech_detection(self.speech_detection)
         kwargs: dict = {
             "language": language,
             "word_timestamps": True,
-            "vad_filter": True,
+            "vad_filter": speech_detection != "off",
         }
+        if speech_detection == "sensitive":
+            kwargs["vad_parameters"] = {
+                "threshold": 0.25,
+                "min_silence_duration_ms": 160,
+            }
         if initial_prompt:
             kwargs["initial_prompt"] = initial_prompt
         if _repo_for_model(self.model_name) == _MODEL_REPOS["crisperwhisper"]:
@@ -309,13 +318,18 @@ class Transcriber:
                 )
             )
 
-        from faster_whisper import BatchedInferencePipeline
+        if speech_detection == "off":
+            # Installed BatchedInferencePipeline refuses long unfiltered audio,
+            # so call WhisperModel.transcribe directly when VAD is off.
+            segments, _info = model.transcribe(audio_path, **kwargs)
+        else:
+            from faster_whisper import BatchedInferencePipeline
 
-        # Batched decoding cuts at VAD silences instead of fixed 30 s windows,
-        # so joins no longer land mid-word.
-        segments, _info = BatchedInferencePipeline(model).transcribe(
-            audio_path, **kwargs
-        )
+            # Batched decoding cuts at VAD silences instead of fixed 30 s windows,
+            # so joins no longer land mid-word.
+            segments, _info = BatchedInferencePipeline(model).transcribe(
+                audio_path, **kwargs
+            )
 
         words: list[Word] = []
         for seg_id, seg in enumerate(segments):

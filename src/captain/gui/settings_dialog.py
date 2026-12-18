@@ -19,9 +19,11 @@ from PySide6.QtWidgets import (
 from ..config import (
     REPEAT_MODES,
     REPEAT_SENSITIVITIES,
+    SPEECH_DETECTIONS,
     WHISPER_MODELS,
     normalize_repeat_mode,
     normalize_repeat_sensitivity,
+    normalize_speech_detection,
 )
 
 
@@ -49,6 +51,25 @@ class SettingsDialog(QDialog):
             "(\u2248 3.1 GB) keeps ums, uhs and repeats; non-commercial license."
         )
         self._initial_model = current_model
+
+        speech_labels = {
+            "standard": "Standard",
+            "sensitive": "Sensitive",
+            "off": "Off",
+        }
+        self.speech_detection_combo = QComboBox()
+        for mode in SPEECH_DETECTIONS:
+            self.speech_detection_combo.addItem(speech_labels[mode], mode)
+        self.speech_detection_combo.setCurrentIndex(
+            self.speech_detection_combo.findData(
+                normalize_speech_detection(cfg.get("speech_detection"))
+            )
+        )
+        self.speech_detection_combo.setToolTip(
+            "Standard filters silence normally. Sensitive catches quieter or "
+            "whispered speech. Off disables silence filtering and runs slower "
+            "full-audio transcription."
+        )
 
         self.font_combo = QFontComboBox()
         family = str(cfg.get("transcript_font_family") or "").strip()
@@ -129,6 +150,7 @@ class SettingsDialog(QDialog):
         self.repeat_mode_combo.currentIndexChanged.connect(self._sync_repeat_controls)
 
         form.addRow("Whisper model", self.model_combo)
+        form.addRow("Speech detection", self.speech_detection_combo)
         form.addRow("Font", self.font_combo)
         form.addRow("Size", self.size_spin)
         form.addRow("Word spacing", self.spacing_spin)
@@ -164,6 +186,7 @@ class SettingsDialog(QDialog):
             "silence_keep_before": self.keep_before_spin.value(),
             "repeat_mode": self.repeat_mode_combo.currentData(),
             "repeat_sensitivity": self.repeat_sensitivity_combo.currentData(),
+            "speech_detection": self.speech_detection_combo.currentData(),
         }
         model = self.model_combo.currentText()
         if model != self._initial_model:

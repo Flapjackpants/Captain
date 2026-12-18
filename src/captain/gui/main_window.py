@@ -248,6 +248,7 @@ class MainWindow(QMainWindow):
             device=self.cfg["whisper_device"],
             compute_type=self.cfg["whisper_compute_type"],
             models_dir=str(config.models_dir()),
+            speech_detection=self.cfg["speech_detection"],
         )
         self.clips: list[ClipInfo] = []
         self.current_clip: ClipInfo | None = None
@@ -720,6 +721,11 @@ class MainWindow(QMainWindow):
                 device=self.cfg["whisper_device"],
                 compute_type=self.cfg["whisper_compute_type"],
                 models_dir=str(config.models_dir()),
+                speech_detection=self.cfg["speech_detection"],
+            )
+        else:
+            self.transcriber.speech_detection = config.normalize_speech_detection(
+                self.cfg.get("speech_detection")
             )
         self._apply_typography_from_cfg()
         self.view.set_silence_thresholds(

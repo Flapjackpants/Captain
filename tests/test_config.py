@@ -119,3 +119,28 @@ def test_settings_dialog_sensitivity_follows_mode():
     assert not dlg.repeat_sensitivity_combo.isEnabled()
     dlg.repeat_mode_combo.setCurrentIndex(dlg.repeat_mode_combo.findData("smart"))
     assert dlg.repeat_sensitivity_combo.isEnabled()
+
+
+def test_normalize_speech_detection():
+    for valid in ("standard", "sensitive", "off"):
+        assert config.normalize_speech_detection(valid) == valid
+    for bad in (None, "", "Standard", "loud", 123, True, ["x"], {"k": "v"}):
+        assert config.normalize_speech_detection(bad) == "standard"
+
+
+def test_load_config_speech_detection_defaults_and_legacy(cfg_path):
+    assert config.load_config()["speech_detection"] == "standard"
+    cfg_path.write_text(json.dumps({"whisper_model": "medium"}))
+    cfg = config.load_config()
+    assert cfg["speech_detection"] == "standard"
+    assert cfg["whisper_model"] == "medium"
+
+
+def test_load_config_keeps_and_normalizes_speech_detection(cfg_path):
+    for mode in ("standard", "sensitive", "off"):
+        cfg_path.write_text(json.dumps({"speech_detection": mode}))
+        assert config.load_config()["speech_detection"] == mode
+
+    for bad in ("unknown", ["unhashable"], {"bad": 1}, 42, False):
+        cfg_path.write_text(json.dumps({"speech_detection": bad}))
+        assert config.load_config()["speech_detection"] == "standard"

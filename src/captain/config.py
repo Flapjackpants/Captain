@@ -17,6 +17,7 @@ DEFAULTS: dict[str, Any] = {
     "whisper_device": "auto",
     "whisper_compute_type": "int8",
     "language": None,  # autodetect
+    "speech_detection": "standard",  # "standard" | "sensitive" | "off"
     "silence_min_duration": 0.1,   # legacy; Trim Silence uses SILENCE_DISPLAY_MIN
     "silence_keep_after": 0.20,    # silence kept after a word's end when trimming; protects word tails
     "silence_keep_before": 0.03,   # silence kept before a word's start when trimming
@@ -41,6 +42,7 @@ APPLY_MODES = frozenset({"replace_in_place", "replace_ripple", "new_timeline"})
 WHISPER_MODELS: tuple[str, ...] = ("small", "medium", "large-v3-turbo", "large-v3", "crisperwhisper")
 REPEAT_MODES: tuple[str, ...] = ("smart", "exact")
 REPEAT_SENSITIVITIES: tuple[str, ...] = ("conservative", "balanced", "aggressive")
+SPEECH_DETECTIONS: tuple[str, ...] = ("standard", "sensitive", "off")
 
 
 def normalize_apply_mode(mode: Any) -> str:
@@ -62,6 +64,13 @@ def normalize_repeat_sensitivity(level: Any) -> str:
     if isinstance(level, str) and level in REPEAT_SENSITIVITIES:
         return level
     return str(DEFAULTS["repeat_sensitivity"])
+
+
+def normalize_speech_detection(value: Any) -> str:
+    """Return a valid speech_detection; unknown or unhashable values fall back."""
+    if isinstance(value, str) and value in SPEECH_DETECTIONS:
+        return value
+    return str(DEFAULTS["speech_detection"])
 
 
 def data_dir() -> Path:
@@ -103,6 +112,7 @@ def load_config() -> dict[str, Any]:
     cfg["apply_mode"] = normalize_apply_mode(cfg.get("apply_mode"))
     cfg["repeat_mode"] = normalize_repeat_mode(cfg.get("repeat_mode"))
     cfg["repeat_sensitivity"] = normalize_repeat_sensitivity(cfg.get("repeat_sensitivity"))
+    cfg["speech_detection"] = normalize_speech_detection(cfg.get("speech_detection"))
     return cfg
 
 
