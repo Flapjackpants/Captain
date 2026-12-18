@@ -279,7 +279,7 @@ class MainWindow(QMainWindow):
         top.setSpacing(8)
         self.playhead_btn = QPushButton("Use Playhead Clip")
         self.playhead_btn.setToolTip(
-            "Select the video clip currently under the Resolve playhead"
+            "Select the video or audio clip currently under the Resolve playhead"
         )
         self.playhead_btn.clicked.connect(self._use_playhead_clip)
         self.clip_combo = QComboBox()
@@ -632,6 +632,7 @@ class MainWindow(QMainWindow):
         for i, c in enumerate(self.clips):
             if (
                 c.track_type == clip.track_type
+                and c.track_index == clip.track_index
                 and c.timeline_start_frame == clip.timeline_start_frame
                 and c.source_start_frame == clip.source_start_frame
             ):
@@ -1189,12 +1190,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Create Captions",
-                "Load a transcript and select its video clip first.",
+                "Load a transcript and select a video or audio clip first.",
             )
             return
-        if clip.track_type != "video":
+        if clip.track_type not in ("video", "audio"):
             QMessageBox.warning(
-                self, "Create Captions", "Captions can only be added above a video clip."
+                self, "Create Captions", "Captions require a video or audio clip."
             )
             return
 
@@ -1219,31 +1220,32 @@ class MainWindow(QMainWindow):
         preview_source = "neutral"
         try:
             timeline_info = self.resolve.timeline_info()
-            with tempfile.TemporaryDirectory(prefix="captain_caption_preview_") as tmp:
-                image_path = str(Path(tmp) / "timeline-frame.png")
-                try:
-                    captured_path = self.resolve.capture_current_frame(
-                        image_path, getattr(clip, "track_index", 1)
-                    )
-                except Exception as capture_error:
-                    log.warning("Could not capture Resolve timeline frame: %s", capture_error)
-                    captured_path = None
-                if captured_path:
-                    preview_path = (
-                        captured_path if isinstance(captured_path, str) else image_path
-                    )
-                    preview = QPixmap(preview_path)
-                    if not preview.isNull():
-                        preview_source = "timeline"
-                if preview.isNull() and clip.file_path:
-                    frame_path = str(Path(tmp) / "clip-frame.png")
-                    midpoint = clip.source_start_sec + clip.duration_sec / 2.0
+            if clip.track_type == "video":
+                with tempfile.TemporaryDirectory(prefix="captain_caption_preview_") as tmp:
+                    image_path = str(Path(tmp) / "timeline-frame.png")
                     try:
-                        preview = QPixmap(extract_frame(clip.file_path, midpoint, frame_path))
+                        captured_path = self.resolve.capture_current_frame(
+                            image_path, getattr(clip, "track_index", 1)
+                        )
+                    except Exception as capture_error:
+                        log.warning("Could not capture Resolve timeline frame: %s", capture_error)
+                        captured_path = None
+                    if captured_path:
+                        preview_path = (
+                            captured_path if isinstance(captured_path, str) else image_path
+                        )
+                        preview = QPixmap(preview_path)
                         if not preview.isNull():
-                            preview_source = "clip"
-                    except Exception as frame_error:
-                        log.warning("Could not extract selected clip preview frame: %s", frame_error)
+                            preview_source = "timeline"
+                    if preview.isNull() and clip.file_path:
+                        frame_path = str(Path(tmp) / "clip-frame.png")
+                        midpoint = clip.source_start_sec + clip.duration_sec / 2.0
+                        try:
+                            preview = QPixmap(extract_frame(clip.file_path, midpoint, frame_path))
+                            if not preview.isNull():
+                                preview_source = "clip"
+                        except Exception as frame_error:
+                            log.warning("Could not extract selected clip preview frame: %s", frame_error)
         except Exception as e:
             log.warning("Could not capture Resolve preview frame: %s", e)
 
@@ -1305,7 +1307,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "Create Captions",
-            f"Created {count} Text+ caption clips above '{clip.name}'.",
+            f"Created {count} Text+ caption clips on the timeline for '{clip.name}'.",
         )
 
     def _save_session(

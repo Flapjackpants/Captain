@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -141,6 +142,73 @@ def _make_clip_id(track_type: str, track_index: int, start: int, source_start: i
     return f"{track_type}:{track_index}:{start}:{source_start}"
 
 
+_TIMECODE_RE = re.compile(r"^(\d+):(\d+):(\d+)([:;])(\d+)$")
+
+
+def _parse_timecode_frame(tc: Any, fps: float) -> int | None:
+    """Parse hh:mm:ss:ff or 29.97/59.94 drop-frame hh:mm:ss;ff into an absolute frame."""
+    if not isinstance(tc, str):
+        return None
+    match = _TIMECODE_RE.match(tc.strip())
+    if not match:
+        return None
+    hh, mm, ss, sep, ff = (
+        int(match.group(1)),
+        int(match.group(2)),
+        int(match.group(3)),
+        match.group(4),
+        int(match.group(5)),
+    )
+    timebase = int(round(fps))
+    if timebase <= 0 or mm >= 60 or ss >= 60 or ff >= timebase:
+        return None
+    if sep == ";":
+        if timebase == 30:
+            drop_frames = 2
+        elif timebase == 60:
+            drop_frames = 4
+        else:
+            return None
+        if ss == 0 and (mm % 10) != 0 and ff < drop_frames:
+            return None
+        total_minutes = 60 * hh + mm
+        dropped = drop_frames * (total_minutes - (total_minutes // 10))
+        return ((hh * 3600 + mm * 60 + ss) * timebase) + ff - dropped
+    return ((hh * 3600 + mm * 60 + ss) * timebase) + ff
+
+
+def _playhead_frame(timeline: Any, fps: float) -> tuple[str, int | None]:
+    """Return (raw_timecode, timeline_frame) respecting GetStartFrame/GetStartTimecode."""
+    tc = ""
+    try:
+        tc = str(timeline.GetCurrentTimecode() or "")
+    except Exception:
+        return ("", None)
+    current_frame = _parse_timecode_frame(tc, fps)
+    if current_frame is None:
+        return (tc, None)
+
+    start_frame: int | None = None
+    try:
+        raw_sf = timeline.GetStartFrame()
+        if raw_sf is not None and not isinstance(raw_sf, bool):
+            start_frame = int(raw_sf)
+    except Exception:
+        start_frame = None
+
+    start_tc_frame: int | None = None
+    try:
+        raw_st = timeline.GetStartTimecode()
+        if raw_st:
+            start_tc_frame = _parse_timecode_frame(str(raw_st), fps)
+    except Exception:
+        start_tc_frame = None
+
+    if start_frame is not None and start_tc_frame is not None:
+        return (tc, start_frame + current_frame - start_tc_frame)
+    return (tc, current_frame)
+
+
 class ResolveHandler:
     """Direct Resolve API host. Used by the bridge server (and Studio fallback)."""
 
@@ -258,25 +326,13 @@ class ResolveHandler:
                 return default
 
         fps = self.timeline_fps()
-        tc = ""
-        try:
-            tc = str(timeline.GetCurrentTimecode() or "")
-        except Exception:
-            pass
-        playhead_frame = 0
-        parts = tc.split(":")
-        if len(parts) == 4:
-            try:
-                hh, mm, ss, ff = (int(part) for part in parts)
-                playhead_frame = ((hh * 3600 + mm * 60 + ss) * int(round(fps))) + ff
-            except ValueError:
-                pass
+        tc, playhead_frame = _playhead_frame(timeline, fps)
         return {
             "fps": fps,
             "width": int(setting("timelineResolutionWidth", 1920)),
             "height": int(setting("timelineResolutionHeight", 1080)),
             "playhead_timecode": tc,
-            "playhead_frame": playhead_frame,
+            "playhead_frame": playhead_frame if playhead_frame is not None else 0,
         }
 
     def capture_current_frame(self, image_path: str, keep_track: int | None = None) -> str | None:
@@ -767,8 +823,8 @@ class ResolveHandler:
     ) -> int:
         """Append Text+ title clips from the Media Pool caption template above the selected clip."""
         host_clip = self._lookup_clip(clip)
-        if host_clip.track_type != "video":
-            raise ResolveError("Choose a video clip before creating captions.")
+        if host_clip.track_type not in ("video", "audio"):
+            raise ResolveError("Choose a video or audio clip before creating captions.")
         if not captions:
             raise ResolveError("There are no caption segments to create.")
         timeline = self._timeline()
@@ -921,12 +977,31 @@ class ResolveHandler:
         return clips
 
     def clip_under_playhead(self) -> ClipInfo:
-        """Return the video clip under the Edit-page playhead."""
+        """Return the video clip under the Edit-page playhead, or a unique audio clip."""
         timeline = self._timeline()
         item = timeline.GetCurrentVideoItem()
         if item is None:
+            fps = self.timeline_fps()
+            _tc, playhead = _playhead_frame(timeline, fps)
+            if playhead is None:
+                raise ResolveError(
+                    "No video or audio clip under the playhead: could not read a valid playhead timecode."
+                )
+            clips = self.list_clips()
+            matches = [
+                clip
+                for clip in clips
+                if clip.track_type == "audio"
+                and clip.timeline_start_frame <= playhead < clip.timeline_end_frame
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise ResolveError(
+                    "Multiple audio clips are under the playhead. Choose the clip from the dropdown instead."
+                )
             raise ResolveError(
-                "No video clip under the playhead. Move the playhead over a clip."
+                "No video or audio clip under the playhead. Move the playhead over a clip."
             )
         clips = self.list_clips()
         start = int(item.GetStart())

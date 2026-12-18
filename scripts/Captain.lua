@@ -360,6 +360,73 @@ local function timeline_fps()
     return fps
 end
 
+local function parse_timecode_frame(tc, fps)
+    if type(tc) ~= "string" then
+        return nil
+    end
+    local trimmed = tc:match("^%s*(.-)%s*$")
+    local hh_s, mm_s, ss_s, sep, ff_s = trimmed:match("^(%d+):(%d+):(%d+)([:;])(%d+)$")
+    if not hh_s then
+        return nil
+    end
+    local hh = tonumber(hh_s)
+    local mm = tonumber(mm_s)
+    local ss = tonumber(ss_s)
+    local ff = tonumber(ff_s)
+    local timebase = math.floor(fps + 0.5)
+    if not hh or not mm or not ss or not ff or timebase <= 0 then
+        return nil
+    end
+    if mm >= 60 or ss >= 60 or ff >= timebase then
+        return nil
+    end
+    if sep == ";" then
+        local drop_frames
+        if timebase == 30 then
+            drop_frames = 2
+        elseif timebase == 60 then
+            drop_frames = 4
+        else
+            return nil
+        end
+        if ss == 0 and (mm % 10) ~= 0 and ff < drop_frames then
+            return nil
+        end
+        local total_minutes = 60 * hh + mm
+        local dropped = drop_frames * (total_minutes - math.floor(total_minutes / 10))
+        return ((hh * 3600 + mm * 60 + ss) * timebase) + ff - dropped
+    end
+    return ((hh * 3600 + mm * 60 + ss) * timebase) + ff
+end
+
+local function playhead_frame_from_timeline(timeline, fps)
+    local tc = ""
+    local ok_tc, value = pcall(function() return timeline:GetCurrentTimecode() end)
+    if ok_tc and value then
+        tc = tostring(value)
+    else
+        return "", nil
+    end
+    local current_frame = parse_timecode_frame(tc, fps)
+    if not current_frame then
+        return tc, nil
+    end
+    local start_frame = nil
+    local ok_sf, sf_val = pcall(function() return timeline:GetStartFrame() end)
+    if ok_sf and type(sf_val) == "number" then
+        start_frame = math.floor(sf_val)
+    end
+    local start_tc_frame = nil
+    local ok_st, st_val = pcall(function() return timeline:GetStartTimecode() end)
+    if ok_st and st_val then
+        start_tc_frame = parse_timecode_frame(tostring(st_val), fps)
+    end
+    if start_frame ~= nil and start_tc_frame ~= nil then
+        return tc, start_frame + current_frame - start_tc_frame
+    end
+    return tc, current_frame
+end
+
 local function timeline_info()
     local timeline = current_timeline()
     local project = current_project()
@@ -372,23 +439,13 @@ local function timeline_info()
     if not height then
         height = safe_number(project:GetSetting("timelineResolutionHeight"), 1080)
     end
-    local tc = ""
-    local ok_tc, value = pcall(function() return timeline:GetCurrentTimecode() end)
-    if ok_tc and value then
-        tc = tostring(value)
-    end
-    local hh, mm, ss, ff = tc:match("^(%d+):(%d+):(%d+):(%d+)$")
-    local playhead = 0
-    if hh then
-        playhead = ((tonumber(hh) * 3600 + tonumber(mm) * 60 + tonumber(ss))
-            * math.floor(fps + 0.5)) + tonumber(ff)
-    end
+    local tc, playhead = playhead_frame_from_timeline(timeline, fps)
     return {
         fps = fps,
         width = width,
         height = height,
         playhead_timecode = tc,
-        playhead_frame = playhead,
+        playhead_frame = playhead or 0,
     }
 end
 
@@ -669,7 +726,27 @@ local function clip_under_playhead()
     local timeline = current_timeline()
     local item = timeline:GetCurrentVideoItem()
     if not item then
-        error("No video clip under the playhead. Move the playhead over a clip.")
+        local fps = timeline_fps()
+        local _, playhead = playhead_frame_from_timeline(timeline, fps)
+        if not playhead then
+            error("No video or audio clip under the playhead: could not read a valid playhead timecode.")
+        end
+        local listed = list_clips()
+        local matches = {}
+        for _, clip in ipairs(listed) do
+            if clip.track_type == "audio"
+                and clip.timeline_start_frame <= playhead
+                and playhead < clip.timeline_end_frame then
+                matches[#matches + 1] = clip
+            end
+        end
+        if #matches == 1 then
+            return matches[1]
+        elseif #matches > 1 then
+            error("Multiple audio clips are under the playhead. Choose the clip from the dropdown instead.")
+        else
+            error("No video or audio clip under the playhead. Move the playhead over a clip.")
+        end
     end
     local listed = list_clips()
     local start_f = safe_number(item:GetStart(), 0)
@@ -1098,8 +1175,11 @@ local function create_captions(clip_id, captions, settings)
         list_clips()
         clip = clips_by_id[clip_id]
     end
-    if not clip or clip.track_type ~= "video" then
-        error("Choose a video clip before creating captions.")
+    if not clip then
+        error("Unknown clip id '" .. tostring(clip_id) .. "'. Refresh the clip list and try again.")
+    end
+    if clip.track_type ~= "video" and clip.track_type ~= "audio" then
+        error("Choose a video or audio clip before creating captions.")
     end
     if not captions or #captions == 0 then
         error("There are no caption segments to create.")

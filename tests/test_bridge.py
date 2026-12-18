@@ -746,3 +746,101 @@ def test_concurrent_calls(bridge_pair):
         t.join(timeout=5)
     assert not errors
     assert results == ["Episode 1"] * 8
+
+
+def test_audio_clip_caption_targets_v1_when_no_video_tracks():
+    timeline = _FakeCaptionTimeline({})
+    media_pool, template = _captain_bin_pool(timeline)
+    handler, _video_clip = _caption_handler(timeline, media_pool)
+    audio_clip = ClipInfo(
+        clip_id="audio:3:10:0",
+        name="Voiceover.m4a",
+        track_type="audio",
+        track_index=3,
+        timeline_start_frame=10,
+        timeline_end_frame=110,
+        source_start_frame=0,
+        source_end_frame=100,
+        file_path="/tmp/voiceover.m4a",
+        fps=24,
+    )
+    handler._clips[audio_clip.clip_id] = audio_clip
+
+    count = handler.create_captions(
+        audio_clip,
+        [{"text": "Hello audio", "start_frame": 10, "end_frame": 20, "write_on_end_frame": 10}],
+        {"write_on": False},
+    )
+
+    assert count == 1
+    assert media_pool.requests[0]["trackIndex"] == 1
+    assert media_pool.requests[0]["recordFrame"] == 10
+    assert media_pool.requests[0]["mediaPoolItem"] is template
+    assert len(timeline.tracks[1]) == 1
+
+
+def test_audio_clip_caption_adds_track_when_top_video_track_occupied():
+    timeline = _FakeCaptionTimeline({1: [_FakeTitleItem(10, 20)]})
+    media_pool, template = _captain_bin_pool(timeline)
+    handler, _video_clip = _caption_handler(timeline, media_pool)
+    audio_clip = ClipInfo(
+        clip_id="audio:3:10:0",
+        name="Voiceover.m4a",
+        track_type="audio",
+        track_index=3,
+        timeline_start_frame=10,
+        timeline_end_frame=110,
+        source_start_frame=0,
+        source_end_frame=100,
+        file_path="/tmp/voiceover.m4a",
+        fps=24,
+    )
+    handler._clips[audio_clip.clip_id] = audio_clip
+
+    count = handler.create_captions(
+        audio_clip,
+        [{"text": "Hello audio", "start_frame": 10, "end_frame": 20, "write_on_end_frame": 10}],
+        {"write_on": False},
+    )
+
+    assert count == 1
+    assert media_pool.requests[0]["trackIndex"] == 2
+    assert media_pool.requests[0]["recordFrame"] == 10
+    assert media_pool.requests[0]["mediaPoolItem"] is template
+    assert len(timeline.tracks[2]) == 1
+
+
+def test_create_captions_still_rejects_unknown_id_type_and_empty_segments():
+    timeline = _FakeCaptionTimeline({1: []})
+    media_pool, _template = _captain_bin_pool(timeline)
+    handler, video_clip = _caption_handler(timeline, media_pool)
+
+    with pytest.raises(ResolveError, match="Unknown clip id"):
+        handler.create_captions(
+            "audio:9:0:0",
+            [{"text": "Hi", "start_frame": 0, "end_frame": 10, "write_on_end_frame": 0}],
+            {},
+        )
+
+    bad_type = ClipInfo(
+        clip_id="subtitle:1:0:0",
+        name="Sub",
+        track_type="subtitle",
+        track_index=1,
+        timeline_start_frame=0,
+        timeline_end_frame=100,
+        source_start_frame=0,
+        source_end_frame=100,
+        file_path="",
+        fps=24,
+    )
+    handler._clips[bad_type.clip_id] = bad_type
+    with pytest.raises(ResolveError, match="video or audio"):
+        handler.create_captions(
+            bad_type,
+            [{"text": "Hi", "start_frame": 0, "end_frame": 10, "write_on_end_frame": 0}],
+            {},
+        )
+
+    with pytest.raises(ResolveError, match="no caption segments"):
+        handler.create_captions(video_clip, [], {})
