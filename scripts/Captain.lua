@@ -508,8 +508,23 @@ local function render_clip_audio(clip_id, output_path)
     local project = current_project()
     local previous_settings = nil
     local previous_format, previous_codec = nil, nil
-    local job_id = nil
+    local open_jobs = {}
+    local function delete_job(job_id)
+        for index, existing in ipairs(open_jobs) do
+            if existing == job_id then
+                table.remove(open_jobs, index)
+                pcall(function() project:DeleteRenderJob(job_id) end)
+                return
+            end
+        end
+    end
     local ok, result = pcall(function()
+        if project.IsRenderingInProgress then
+            local ok_check, rendering = pcall(function() return project:IsRenderingInProgress() end)
+            if ok_check and rendering then
+                error("Resolve is already rendering another job. Wait for it to finish, then try again.")
+            end
+        end
         pcall(function() previous_settings = project:GetRenderSettings() end)
         pcall(function()
             local current_format, current_codec = project:GetCurrentRenderFormatAndCodec()
@@ -527,18 +542,18 @@ local function render_clip_audio(clip_id, output_path)
         local known_formats = {}
         for display_format, extension in pairs(formats) do
             extension = tostring(extension):lower():gsub("^%.", "")
-            if extension == "wav" or extension == "mov" or extension == "mp4" then
+            if (extension == "wav" or extension == "mov" or extension == "mp4")
+                and not known_formats[extension] then
+                known_formats[extension] = true
                 table.insert(format_entries, {
                     id = extension,
                     extension = extension,
                     display = tostring(display_format),
                 })
-                known_formats[extension] = true
             end
         end
         -- Some Resolve builds omit usable containers from GetRenderFormats().
-        -- Probe the documented extension IDs anyway; Resolve's scripting API
-        -- expects IDs such as "mov", not Deliver-page labels such as "QuickTime".
+        -- The API expects IDs such as "mov", not Deliver-page labels.
         local known_candidates = {
             { id = "wav", extension = "wav", display = "Wave" },
             { id = "mov", extension = "mov", display = "QuickTime" },
@@ -546,6 +561,7 @@ local function render_clip_audio(clip_id, output_path)
         }
         for _, candidate in ipairs(known_candidates) do
             if not known_formats[candidate.extension] then
+                known_formats[candidate.extension] = true
                 table.insert(format_entries, candidate)
             end
         end
@@ -553,92 +569,149 @@ local function render_clip_audio(clip_id, output_path)
         table.sort(format_entries, function(a, b)
             return (order[a.extension] or 9) < (order[b.extension] or 9)
         end)
-        local selected_format, selected_codec, selected_extension = nil, nil, nil
-        local tried_formats = {}
+        local candidates = {}
+        local seen = {}
         for _, entry in ipairs(format_entries) do
             local render_format = entry.id
             local ok_codecs, codecs = pcall(function()
                 return project:GetRenderCodecs(render_format)
             end)
-            if not ok_codecs then codecs = {} end
-            local candidates = {}
-            for label, codec in pairs(codecs or {}) do
+            if not ok_codecs or type(codecs) ~= "table" then codecs = {} end
+            local preferred = {}
+            for label, codec in pairs(codecs) do
                 local code = tostring(codec)
-                if entry.extension == "wav" then
-                    if (tostring(label) .. " " .. code):lower():find("pcm", 1, true) and code ~= "" then
-                        table.insert(candidates, code)
+                if render_format == "wav" then
+                    if code ~= "" and (tostring(label) .. " " .. code):lower():find("pcm", 1, true) then
+                        table.insert(preferred, code)
                     end
                 elseif code ~= "" then
-                    table.insert(candidates, code)
+                    table.insert(preferred, code)
                 end
             end
-            if #candidates == 0 and entry.extension == "wav" then
-                candidates = { "LinearPCM" }
-            elseif #candidates == 0 and entry.extension == "mov" then
-                candidates = { "H264", "ProRes422" }
-            elseif #candidates == 0 and entry.extension == "mp4" then
-                candidates = { "H264" }
+            if #preferred == 0 then
+                if entry.extension == "wav" then
+                    preferred = { "LinearPCM" }
+                elseif entry.extension == "mov" then
+                    preferred = { "H264", "ProRes422" }
+                else
+                    preferred = { "H264" }
+                end
             end
-            table.sort(candidates, function(a, b)
-                local function priority(codec)
-                    codec = codec:lower()
-                    if codec == "h264" then return 0 end
-                    if codec:find("prores422", 1, true) then return 1 end
+            table.sort(preferred, function(a, b)
+                local function priority(code)
+                    code = code:lower()
+                    if code == "h264" then return 0 end
+                    if code:find("prores422", 1, true) then return 1 end
                     return 2
                 end
                 return priority(a) < priority(b)
             end)
-            for _, codec in ipairs(candidates) do
-                table.insert(tried_formats, entry.display .. " (" .. render_format .. ")/" .. codec)
-                local ok_format, accepted = pcall(function()
-                    return project:SetCurrentRenderFormatAndCodec(render_format, codec)
-                end)
-                if ok_format and accepted then
-                    selected_format = render_format
-                    selected_codec = codec
-                    selected_extension = entry.extension
-                    break
+            local container = {}
+            local container_seen = {}
+            for _, codec in ipairs(preferred) do
+                local key = codec:lower()
+                if codec ~= "" and not container_seen[key] then
+                    container_seen[key] = true
+                    table.insert(container, codec)
+                    if #container == 2 then break end
                 end
             end
-            if selected_format then break end
+            for _, codec in ipairs(container) do
+                local key = render_format .. "/" .. codec:lower()
+                if not seen[key] then
+                    seen[key] = true
+                    table.insert(candidates, {
+                        format = render_format,
+                        extension = entry.extension,
+                        display = entry.display,
+                        codec = codec,
+                    })
+                end
+            end
         end
-        if not selected_format then
-            error("Resolve could not select a WAV or audio-only MOV render format. Tried "
-                .. (#tried_formats > 0 and table.concat(tried_formats, ", ")
-                    or "WAV/LinearPCM and MOV codecs"))
+        local attempted = {}
+        local active_job, active_extension, active_path = nil, nil, nil
+        local start_rejected = false
+        for _, candidate in ipairs(candidates) do
+            local label = candidate.display .. " (" .. candidate.format .. ")/" .. candidate.codec
+            local ok_format, accepted = pcall(function()
+                return project:SetCurrentRenderFormatAndCodec(candidate.format, candidate.codec)
+            end)
+            if not ok_format or not accepted then
+                table.insert(attempted, label .. ": format rejected")
+            else
+                local settings = {
+                    SelectAllFrames = false,
+                    MarkIn = start_f,
+                    MarkOut = end_f - 1,
+                    TargetDir = folder,
+                    CustomName = prefix,
+                    ExportVideo = false,
+                    ExportAudio = true,
+                }
+                -- H.264 QuickTime rejects LinearPCM / sample-rate fields. WAV
+                -- keeps the standard 48 kHz rate that faster-whisper decodes.
+                if candidate.extension == "wav" then
+                    settings.AudioCodec = "LinearPCM"
+                    settings.AudioBitDepth = 16
+                    settings.AudioSampleRate = 48000
+                elseif candidate.extension == "mp4" then
+                    settings.AudioCodec = "aac"
+                    settings.AudioBitDepth = 16
+                    settings.AudioSampleRate = 48000
+                end
+                local ok_settings, settings_ok = pcall(function()
+                    return project:SetRenderSettings(settings)
+                end)
+                if not ok_settings or not settings_ok then
+                    table.insert(attempted, label .. ": settings rejected")
+                else
+                    local ok_queue, job_id = pcall(function() return project:AddRenderJob() end)
+                    if not ok_queue or not job_id then
+                        table.insert(attempted, label .. ": queue rejected")
+                    else
+                        table.insert(open_jobs, job_id)
+                        local ok_start, started = pcall(function()
+                            return project:StartRendering({ job_id }, false)
+                        end)
+                        if not ok_start then
+                            table.insert(attempted, label .. ": start failed (" .. tostring(started) .. ")")
+                            error("Resolve could not start audio rendering for this clip ("
+                                .. label .. ": " .. tostring(started) .. "). "
+                                .. "Open the compound clip in its own timeline, "
+                                .. "then click Refresh and Transcribe Timeline.")
+                        elseif not started then
+                            start_rejected = true
+                            table.insert(attempted, label .. ": start rejected")
+                            delete_job(job_id)
+                        else
+                            active_job = job_id
+                            active_extension = candidate.extension
+                            active_path = folder .. "/" .. prefix .. "." .. candidate.extension
+                            break
+                        end
+                    end
+                end
+            end
         end
-        local rendered_path = folder .. "/" .. prefix .. "." .. selected_extension
-        local settings = {
-            SelectAllFrames = false,
-            MarkIn = start_f,
-            MarkOut = end_f - 1,
-            TargetDir = folder,
-            CustomName = prefix,
-            ExportVideo = false,
-            ExportAudio = true,
-        }
-        -- H.264 QuickTime rejects LinearPCM / sample-rate fields. WAV can set them.
-        if selected_extension == "wav" then
-            settings.AudioCodec = "LinearPCM"
-            settings.AudioBitDepth = 16
-            settings.AudioSampleRate = 16000
-        elseif selected_extension == "mp4" then
-            settings.AudioCodec = "aac"
-            settings.AudioBitDepth = 16
-            settings.AudioSampleRate = 16000
-        end
-        if not project:SetRenderSettings(settings) then
-            error("Resolve rejected the selected clip audio render settings.")
-        end
-        job_id = project:AddRenderJob()
-        if not job_id then error("Resolve could not queue audio rendering for this clip.") end
-        if not project:StartRendering({ job_id }, false) then
-            error("Resolve could not start audio rendering for this clip.")
+        if not active_job then
+            local message
+            if start_rejected then
+                message = "Resolve could not start audio rendering for this clip. "
+            else
+                message = "Resolve could not render audio for this clip. "
+            end
+            local details = #attempted > 0
+                and table.concat(attempted, "; ")
+                or "no audio render formats available"
+            error(message .. "Tried " .. details .. ". "
+                .. "Open the compound clip in its own timeline, "
+                .. "then click Refresh and Transcribe Timeline.")
         end
         local duration = (end_f - start_f) / math.max(1, safe_number(clip.fps, 24))
         local deadline = os.time() + math.max(300, duration * 10)
         while os.time() < deadline do
-            local status = project:GetRenderJobStatus(job_id) or {}
+            local status = project:GetRenderJobStatus(active_job) or {}
             local state = tostring(status.JobStatus or ""):lower()
             if state == "complete" or state == "completed" then break end
             if state == "failed" or state == "cancelled" or state == "canceled" then
@@ -647,18 +720,25 @@ local function render_clip_audio(clip_id, output_path)
             sleep(0.2)
         end
         if os.time() >= deadline then error("Resolve timed out while rendering clip audio.") end
-        if file_exists(rendered_path) then return rendered_path end
-        return nil
+        if not file_exists(active_path) then
+            error("Resolve finished rendering but did not create the "
+                .. active_extension:upper() .. " file.")
+        end
+        return active_path
     end)
-    if job_id then pcall(function() project:DeleteRenderJob(job_id) end) end
-    if previous_settings then pcall(function() project:SetRenderSettings(previous_settings) end) end
+    for _, job_id in ipairs(open_jobs) do
+        pcall(function() project:DeleteRenderJob(job_id) end)
+    end
     if previous_format and previous_codec then
         pcall(function() project:SetCurrentRenderFormatAndCodec(previous_format, previous_codec) end)
     end
+    if previous_settings then pcall(function() project:SetRenderSettings(previous_settings) end) end
     if not ok then
         error("Could not render selected clip audio in Resolve: " .. tostring(result))
     end
-    if not result then error("Resolve finished rendering but did not create the WAV file.") end
+    if not result then
+        error("Resolve finished rendering but did not create the WAV file.")
+    end
     return result
 end
 

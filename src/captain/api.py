@@ -382,7 +382,7 @@ class ResolveHandler:
                     log.warning("Could not remove temporary Resolve preview still", exc_info=True)
 
     def render_clip_audio(self, clip: ClipInfo | str, output_path: str) -> str:
-        """Render the selected range to WAV or an audio-only MOV fallback."""
+        """Render the selected range with bounded audio-format fallbacks."""
         host_clip = self._lookup_clip(clip)
         project = self._project()
         start = int(host_clip.timeline_start_frame)
@@ -393,8 +393,20 @@ class ResolveHandler:
         path.parent.mkdir(parents=True, exist_ok=True)
         previous_settings = None
         previous_format = None
-        job_id = None
+        open_jobs: list[Any] = []
         try:
+            is_rendering = getattr(project, "IsRenderingInProgress", None)
+            if callable(is_rendering):
+                try:
+                    if is_rendering():
+                        raise ResolveError(
+                            "Resolve is already rendering another job. "
+                            "Wait for it to finish, then try again."
+                        )
+                except ResolveError:
+                    raise
+                except Exception:
+                    pass
             try:
                 previous_settings = project.GetRenderSettings()
             except Exception:
@@ -420,79 +432,134 @@ class ResolveHandler:
                 if extension not in known_formats:
                     format_entries.append((extension, display))
             format_entries.sort(key=lambda entry: {"wav": 0, "mov": 1, "mp4": 2}.get(entry[0], 9))
-            selected_format = None
-            selected_codec = None
-            selected_extension = None
-            attempted = []
-            for render_format, display_format in format_entries:
+            unique_entries: list[tuple[str, str]] = []
+            for extension, display in format_entries:
+                if extension not in {seen for seen, _display in unique_entries}:
+                    unique_entries.append((extension, display))
+            candidates: list[tuple[str, str, str]] = []
+            seen_candidates: set[tuple[str, str]] = set()
+            for render_format, display_format in unique_entries:
                 try:
                     codecs = project.GetRenderCodecs(render_format) or {}
                 except Exception:
                     codecs = {}
                 if render_format == "wav":
-                    codec_candidates = [
+                    preferred = [
                         str(codec)
                         for label, codec in codecs.items()
                         if "pcm" in f"{label} {codec}".lower()
-                    ] or ["LinearPCM"]
+                    ]
                 else:
-                    codec_candidates = [str(codec) for codec in codecs.values() if codec]
-                    codec_candidates.sort(
+                    preferred = [str(codec) for codec in codecs.values() if codec]
+                    preferred.sort(
                         key=lambda codec: (
                             0 if codec.lower() == "h264" else
                             1 if "prores422" in codec.lower() else 2
                         )
                     )
-                    if not codec_candidates:
-                        codec_candidates = ["H264", "ProRes422"] if render_format == "mov" else ["H264"]
-                for codec in dict.fromkeys(codec_candidates):
-                    attempted.append(f"{display_format} ({render_format})/{codec}")
-                    try:
-                        if project.SetCurrentRenderFormatAndCodec(render_format, codec):
-                            selected_format = render_format
-                            selected_codec = codec
-                            selected_extension = render_format
-                            break
-                    except Exception:
+                if not preferred:
+                    preferred = (
+                        ["LinearPCM"] if render_format == "wav" else
+                        ["H264", "ProRes422"] if render_format == "mov" else ["H264"]
+                    )
+                container_codecs: list[str] = []
+                for codec in preferred:
+                    if not codec:
                         continue
-                if selected_format:
-                    break
-            if not selected_format:
-                formats_text = ", ".join(f"{k} ({v})" for k, v in formats.items())
-                raise ResolveError(
-                    "Resolve could not select an audio render format. "
-                    f"Tried {', '.join(attempted) or 'WAV/LinearPCM and MOV codecs'}; "
-                    f"available formats: {formats_text or 'not reported by this Resolve version'}."
+                    if codec.lower() in {existing.lower() for existing in container_codecs}:
+                        continue
+                    container_codecs.append(codec)
+                    if len(container_codecs) == 2:
+                        break
+                for codec in container_codecs:
+                    key = (render_format, codec.lower())
+                    if key in seen_candidates:
+                        continue
+                    seen_candidates.add(key)
+                    candidates.append((render_format, display_format, codec))
+            attempted: list[str] = []
+            active_job = None
+            active_extension = None
+            active_path = None
+            start_rejected = False
+            for render_format, display_format, codec in candidates:
+                label = f"{display_format} ({render_format})/{codec}"
+                try:
+                    accepted = project.SetCurrentRenderFormatAndCodec(render_format, codec)
+                except Exception as exc:
+                    attempted.append(f"{label}: format rejected ({exc})")
+                    continue
+                if not accepted:
+                    attempted.append(f"{label}: format rejected")
+                    continue
+                settings = {
+                    "SelectAllFrames": False,
+                    "MarkIn": start,
+                    "MarkOut": end - 1,
+                    "TargetDir": str(path.parent),
+                    "CustomName": path.stem,
+                    "ExportVideo": False,
+                    "ExportAudio": True,
+                }
+                # H.264 QuickTime rejects LinearPCM / sample-rate fields. WAV
+                # keeps the standard 48 kHz rate that faster-whisper decodes.
+                if render_format == "wav":
+                    settings["AudioCodec"] = "LinearPCM"
+                    settings["AudioBitDepth"] = 16
+                    settings["AudioSampleRate"] = 48000
+                elif render_format == "mp4":
+                    settings["AudioCodec"] = "aac"
+                    settings["AudioBitDepth"] = 16
+                    settings["AudioSampleRate"] = 48000
+                try:
+                    settings_ok = project.SetRenderSettings(settings)
+                except Exception as exc:
+                    attempted.append(f"{label}: settings rejected ({exc})")
+                    continue
+                if not settings_ok:
+                    attempted.append(f"{label}: settings rejected")
+                    continue
+                try:
+                    job_id = project.AddRenderJob()
+                except Exception as exc:
+                    attempted.append(f"{label}: queue rejected ({exc})")
+                    continue
+                if not job_id:
+                    attempted.append(f"{label}: queue rejected")
+                    continue
+                open_jobs.append(job_id)
+                try:
+                    started = project.StartRendering([job_id], False)
+                except Exception as exc:
+                    attempted.append(f"{label}: start failed ({exc})")
+                    raise ResolveError(
+                        f"Resolve could not start audio rendering for this clip ({label}: {exc}). "
+                        "Open the compound clip in its own timeline, then click Refresh and Transcribe Timeline."
+                    ) from exc
+                if not started:
+                    start_rejected = True
+                    attempted.append(f"{label}: start rejected")
+                    self._delete_render_job(project, job_id)
+                    open_jobs.remove(job_id)
+                    continue
+                active_job = job_id
+                active_extension = render_format
+                active_path = path.with_suffix(f".{render_format}")
+                break
+            if active_job is None or active_path is None or active_extension is None:
+                prefix = (
+                    "Resolve could not start audio rendering for this clip. "
+                    if start_rejected
+                    else "Resolve could not render audio for this clip. "
                 )
-            output_path = path.with_suffix(f".{selected_extension}")
-            settings = {
-                "SelectAllFrames": False,
-                "MarkIn": start,
-                "MarkOut": end - 1,
-                "TargetDir": str(path.parent),
-                "CustomName": path.stem,
-                "ExportVideo": False,
-                "ExportAudio": True,
-            }
-            # H.264 QuickTime rejects LinearPCM / sample-rate fields. WAV can set them.
-            if selected_extension == "wav":
-                settings["AudioCodec"] = "LinearPCM"
-                settings["AudioBitDepth"] = 16
-                settings["AudioSampleRate"] = 16000
-            elif selected_extension == "mp4":
-                settings["AudioCodec"] = "aac"
-                settings["AudioBitDepth"] = 16
-                settings["AudioSampleRate"] = 16000
-            if not project.SetRenderSettings(settings):
-                raise ResolveError("Resolve rejected the selected clip audio render settings.")
-            job_id = project.AddRenderJob()
-            if not job_id:
-                raise ResolveError("Resolve could not queue audio rendering for this clip.")
-            if not project.StartRendering([job_id], False):
-                raise ResolveError("Resolve could not start audio rendering for this clip.")
+                details = "; ".join(attempted) or "no audio render formats available"
+                raise ResolveError(
+                    f"{prefix}Tried {details}. "
+                    "Open the compound clip in its own timeline, then click Refresh and Transcribe Timeline."
+                )
             deadline = time.monotonic() + max(300.0, host_clip.duration_sec * 10.0)
             while time.monotonic() < deadline:
-                status = project.GetRenderJobStatus(job_id) or {}
+                status = project.GetRenderJobStatus(active_job) or {}
                 state = str(status.get("JobStatus", "")).lower()
                 if state in {"complete", "completed"}:
                     break
@@ -503,29 +570,21 @@ class ResolveHandler:
                 time.sleep(0.25)
             else:
                 raise ResolveError("Resolve timed out while rendering clip audio.")
-            if output_path.is_file():
-                return str(output_path)
-            candidates = sorted(path.parent.glob(f"{path.stem}*.{selected_extension}"))
+            if active_path.is_file():
+                return str(active_path)
+            candidates = sorted(path.parent.glob(f"{path.stem}*.{active_extension}"))
             if candidates:
                 return str(candidates[0])
             raise ResolveError(
-                f"Resolve finished rendering but did not create the {selected_extension.upper()} file."
+                f"Resolve finished rendering but did not create the {active_extension.upper()} file."
             )
         except ResolveError:
             raise
         except Exception as e:
             raise ResolveError(f"Could not render selected clip audio in Resolve: {e}") from e
         finally:
-            if job_id:
-                try:
-                    project.DeleteRenderJob(job_id)
-                except Exception:
-                    log.warning("Could not remove temporary Resolve render job", exc_info=True)
-            if previous_settings:
-                try:
-                    project.SetRenderSettings(previous_settings)
-                except Exception:
-                    log.warning("Could not restore Resolve render settings", exc_info=True)
+            for job_id in open_jobs:
+                self._delete_render_job(project, job_id)
             if previous_format:
                 try:
                     if isinstance(previous_format, dict):
@@ -536,6 +595,18 @@ class ResolveHandler:
                         project.SetCurrentRenderFormatAndCodec(*previous_format)
                 except Exception:
                     log.warning("Could not restore Resolve render format", exc_info=True)
+            if previous_settings:
+                try:
+                    project.SetRenderSettings(previous_settings)
+                except Exception:
+                    log.warning("Could not restore Resolve render settings", exc_info=True)
+
+    @staticmethod
+    def _delete_render_job(project: Any, job_id: Any) -> None:
+        try:
+            project.DeleteRenderJob(job_id)
+        except Exception:
+            log.warning("Could not remove temporary Resolve render job", exc_info=True)
 
     @staticmethod
     def _textplus_tool(item: Any) -> Any:
